@@ -1,0 +1,127 @@
+name: Build iOS app
+
+# Runs only when started by hand, so free build minutes are not used on every push.
+on:
+  workflow_dispatch:
+    inputs:
+      screenshot:
+        description: Also run the app in a simulator and save a screenshot (uses extra minutes)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ios
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CI: "1"
+  EXPO_NO_TELEMETRY: "1"
+
+jobs:
+  ipa:
+    name: Unsigned IPA
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - name: Generate the Xcode project
+        run: npx expo prebuild --platform ios
+      - name: Build without signing
+        run: |
+          workspace=$(ls -d ios/*.xcworkspace)
+          scheme=$(basename "$workspace" .xcworkspace)
+          xcodebuild build \
+            -workspace "$workspace" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            > xcodebuild.log 2>&1 || { grep -E "error:|BUILD FAILED" xcodebuild.log | head -50; tail -50 xcodebuild.log; exit 1; }
+      - name: Package the IPA
+        run: |
+          app=$(ls -d build/Build/Products/Release-iphoneos/*.app)
+          test -s "$app/main.jsbundle"
+          mkdir Payload
+          cp -R "$app" Payload/
+          zip -qry ios-starter-unsigned.ipa Payload
+          ls -lh ios-starter-unsigned.ipa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-starter-unsigned
+          path: ios-starter-unsigned.ipa
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ipa-build-log
+          path: xcodebuild.log
+          retention-days: 3
+          if-no-files-found: ignore
+
+  screenshot:
+    name: Simulator screenshot
+    if: inputs.screenshot
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Generate the Xcode project
+        run: npx expo prebuild --platform ios
+      - name: Start a simulator
+        run: |
+          udid=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name == "iPhone 17")][0].udid')
+          test "$udid" != "null"
+          echo "UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl boot "$udid"
+      - name: Build for the simulator
+        run: |
+          workspace=$(ls -d ios/*.xcworkspace)
+          scheme=$(basename "$workspace" .xcworkspace)
+          xcodebuild build \
+            -workspace "$workspace" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -destination "id=$UDID" \
+            -derivedDataPath build \
+            ONLY_ACTIVE_ARCH=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            > xcodebuild.log 2>&1 || { grep -E "error:|BUILD FAILED" xcodebuild.log | head -50; tail -50 xcodebuild.log; exit 1; }
+      - name: Launch the app and take a screenshot
+        run: |
+          xcrun simctl bootstatus "$UDID"
+          app=$(ls -d build/Build/Products/Release-iphonesimulator/*.app)
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
+          xcrun simctl install "$UDID" "$app"
+          pid=$(xcrun simctl launch "$UDID" "$bundle_id" | awk '{print $NF}')
+          sleep 15
+          xcrun simctl io "$UDID" screenshot screenshot.png
+          kill -0 "$pid" || { echo "The app closed after launch"; exit 1; }
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshot
+          path: screenshot.png
+          retention-days: 7
+          if-no-files-found: ignore
